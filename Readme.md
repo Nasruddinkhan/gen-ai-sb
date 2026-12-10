@@ -14,12 +14,17 @@ The application currently supports:
 - Returning consistent JSON error responses through global exception handling
 - Learning prompting step by step through dedicated prompting endpoints
 - Running local model experiments with Ollama / Docker model endpoints
+- Using Hugging Face through the OpenAI-compatible router
+- Remembering recent conversation messages with in-memory chat memory
+- Exploring prompt-injection and jailbreak examples
+- Exploring the API through Swagger UI
 
 ## Tech Stack
 
 - Java 25
 - Spring Boot 4.1.0
 - Spring AI 2.0.0
+- springdoc OpenAPI / Swagger UI 3.2.1
 - Maven
 - Apache HttpClient 5
 - OpenAI-compatible chat APIs
@@ -35,7 +40,11 @@ The `advisor` package contains custom Spring AI advisors used by the chat client
 
 The `controller` package contains the REST API controllers for summarization, email drafting, Ollama token probability options, JSON-wrapped responses, AI response details, and streaming responses.
 
-The `prompting` package contains a dedicated controller for learning prompting step by step.
+The `prompting` package contains step-by-step prompting, prompting technique, prompt-hacking, and OpenAI jailbreak controllers.
+
+The `chat` package contains `ChatMemoryController`, which accepts plain-text messages and an explicit conversation ID under the `openai` profile.
+
+The `src/main/resources/prompts` directory contains the resource-based explanation template and the prompt-hacking system instructions.
 
 The `client` package contains `OpenAIClientService`, which demonstrates calling the OpenAI chat completions API directly with Apache HttpClient.
 
@@ -149,7 +158,7 @@ Other common prompt/message types in AI chat systems are assistant messages and 
 
 The `PromptingController` in the `prompting` package is dedicated to learning prompting from simple to more structured examples.
 
-All prompting examples use the configured Ollama `ChatClient`.
+All prompting examples inject the `chatClient` alias for the selected provider. See the chat-memory integration limitation below when using OpenAI, Docker, or Hugging Face.
 
 #### Step 1: User Prompt
 
@@ -351,14 +360,14 @@ curl -X POST http://localhost:8083/v1/api/prompting/techniques/step-by-step \
 
 Spring AI advisors are reusable components that can intercept or decorate chat requests and responses. They are useful for adding cross-cutting behavior without repeating logic in every controller method.
 
-This project configures four advisors in `AppConfig`:
+This project configures four shared advisors in `AppConfig`:
 
 - `PromptValidationAdvisor`
 - `DefaultSystemPromptAdvisor`
 - `SimpleLoggerAdvisor`
 - `SafeGuardAdvisor`
 
-All advisors are registered as default advisors on the OpenAI and Ollama `ChatClient` beans. This means every request made through those clients goes through the advisors automatically.
+These four advisors are registered on both provider-specific clients. The OpenAI-compatible client, used by `openai`, `docker`, and `huggingface`, also registers `MessageChatMemoryAdvisor` as a fifth default advisor. The Ollama client does not currently register a memory advisor. The direct Apache HTTP client bypasses Spring AI advisors.
 
 `PromptValidationAdvisor` is a custom advisor created in this project. It validates the user prompt before the model call. It checks that the message is not empty and that the message is not longer than `120` approximate tokens.
 
@@ -380,7 +389,7 @@ Common advisor use cases include:
 - Retrieval advisor: adds relevant external data before the model answers.
 - Custom advisor: applies application-specific rules before or after a model call.
 
-This project currently implements prompt validation, shared system prompt enrichment, logging, and safeguard behavior.
+This project currently implements prompt validation, shared system prompt enrichment, logging, safeguard behavior, and in-memory message-window memory for the OpenAI-compatible client.
 
 Advisors are best for prompt and response pipeline behavior. Examples include validation before the model call, logging, memory, retrieval, and safety checks.
 
@@ -620,7 +629,10 @@ The handler currently covers:
 - Direct OpenAI HTTP client errors
 - Transient Spring AI errors
 - Non-transient Spring AI errors
-- Unexpected runtime errors
+- OpenAI SDK connection errors (`OpenAIIoException`): HTTP 502
+- Unexpected runtime errors: HTTP 500
+
+For all handled 5xx errors, the handler logs the HTTP method, path, status, and full exception, including nested causes. A `SimpleLoggerAdvisor` DEBUG request entry is diagnostic output, not an exception. For OpenAI connection failures, inspect the server console for `Caused by:`; the response alone does not identify a certificate, DNS, timeout, or proxy problem.
 
 The `/v1/api/ollama/chat/response-details` endpoint also handles missing AI metadata safely. Some providers do not always return model id, response id, token usage, or content filter details, so the endpoint returns `null` or an empty set for missing metadata instead of failing.
 
@@ -634,10 +646,10 @@ Choose one AI provider using a Spring profile:
 
 | Profile | Configuration | Available endpoints |
 | --- | --- | --- |
-| `ollama` | Local Ollama, `mistral:7b` | Ollama chat and prompting endpoints |
-| `openai` (default) | OpenAI, `gpt-4o`; requires `OPENAI_API_KEY` | `/v1/api/chat/**` |
-| `docker` | Local Docker OpenAI-compatible endpoint, `docker.io/ai/gemma3:4b` | `/v1/api/chat/**` |
-| `huggingface` | Hugging Face chat; requires `HUGGINGFACE_API_KEY` and `HUGGINGFACE_MODEL` | `/v1/api/chat/**` |
+| `ollama` | Local Ollama, `mistral:7b` | Ollama chat, prompting, prompt-hacking |
+| `openai` (default) | OpenAI, `gpt-4o`; requires `OPENAI_API_KEY` | OpenAI-compatible chat, prompting, prompt-hacking, jailbreak, chat memory |
+| `docker` | Local Docker OpenAI-compatible endpoint, `docker.io/ai/gemma3:4b` | OpenAI-compatible chat, prompting, prompt-hacking |
+| `huggingface` | Hugging Face chat, default `Qwen/Qwen3-32B`; requires `HUGGINGFACE_API_KEY` | OpenAI-compatible chat, prompting, prompt-hacking |
 
 Provider settings live in `application-ollama.yaml`, `application-openai.yaml`, `application-docker.yaml`, and `application-huggingface.yaml`. Both `/v1/api/prompting/**` controllers use the selected provider under every profile. Provider-specific chat controllers load with their matching profiles. Activate one provider profile at a time.
 
@@ -645,7 +657,7 @@ Override Ollama settings with `OLLAMA_BASE_URL` and `OLLAMA_MODEL`, OpenAI setti
 
 The direct HTTP summarization endpoint always calls OpenAI using `OPENAI_API_KEY` and `gpt-4o`, including when the `docker` or `huggingface` profile is active.
 
-For Hugging Face, set `HUGGINGFACE_MODEL` to a chat model currently served by [Inference Providers](https://huggingface.co/docs/inference-providers/tasks/chat-completion). The API uses `https://router.huggingface.co/v1`; override it with `HUGGINGFACE_BASE_URL` if needed. The existing BART summarization script uses a separate task API and is not used by this chat profile.
+For Hugging Face, override the configured `Qwen/Qwen3-32B` default with `HUGGINGFACE_MODEL` to select a chat model currently served by [Inference Providers](https://huggingface.co/docs/inference-providers/tasks/chat-completion). The API uses `https://router.huggingface.co/v1`; override it with `HUGGINGFACE_BASE_URL` if needed. The existing BART summarization script uses a separate task API and is not used by this chat profile.
 
 ## Run Locally
 
@@ -673,6 +685,68 @@ java -jar target/gen-ai-sb-0.0.1-SNAPSHOT.jar --spring.profiles.active=ollama
 In your IDE run configuration, set **Active profiles** to `ollama`, `openai`, `docker`, or `huggingface`, or add `--spring.profiles.active=ollama` as a program argument.
 
 Once running, the API is available at `http://localhost:8083`.
+
+## Swagger UI
+
+The `springdoc-openapi-starter-webmvc-ui` dependency exposes documentation for the
+controllers loaded under the active profile:
+
+- Swagger UI: <http://localhost:8083/swagger-ui.html>
+- OpenAPI JSON: <http://localhost:8083/v3/api-docs>
+
+For the chat-memory endpoint, select `text/plain` as the request content type and
+provide the required `conversationId` query parameter. Enter plain text without
+JSON braces or quotes. Sending `application/json` to this endpoint results in HTTP
+415 before the controller or AI advisors run.
+
+## In-Memory Chat Memory
+
+`AppConfig.chatMemory()` creates a shared `MessageWindowChatMemory` backed by
+`InMemoryChatMemoryRepository`, with `maxMessages(20)`. The window is measured in
+messages, not 20 complete question/answer pairs. Messages live in this application
+process and are lost on restart; there is no database persistence or cross-instance sharing.
+
+The OpenAI-compatible client registers `MessageChatMemoryAdvisor` once as a default
+advisor. The advisor retrieves earlier messages and records new conversation
+messages. Do not register the same memory advisor again in the controller.
+
+`POST /v1/api/chat-memory` is enabled only under `openai` and requires:
+
+- Query parameter: `conversationId`.
+- Request content type: `text/plain`.
+- Request body: the user's message.
+- Response: a Spring AI `ChatClientResponse`, including `chatResponse` and advisor
+  `context`, rather than only the generated answer string.
+
+```bash
+curl -X POST 'http://localhost:8083/v1/api/chat-memory?conversationId=chat-1' \
+  -H 'Content-Type: text/plain' \
+  --data-raw 'My name is Nasruddin.'
+
+curl -X POST 'http://localhost:8083/v1/api/chat-memory?conversationId=chat-1' \
+  -H 'Content-Type: text/plain' \
+  --data-raw 'What is my name?'
+```
+
+Reuse the same ID for the same conversation and a different ID for a separate
+conversation. The current controller accepts a caller-provided ID without an
+ownership check; this example does not implement authenticated user isolation.
+The `chatMemory` bean is shared, not recreated for each HTTP request.
+
+### Current Memory Integration Limitation
+
+The default memory advisor applies to all calls through `openAIChatClient` /
+`chatClient` under `openai`, `docker`, and `huggingface`. In the current source,
+only `ChatMemoryController` supplies `ChatMemory.CONVERSATION_ID`. The other
+Spring AI controllers do not supply this advisor parameter. Their OpenAI-compatible
+calls can therefore fail with `conversationId cannot be null`; adding an HTTP
+query parameter alone does not wire it into those controllers.
+
+To extend memory to those endpoints, their Java call chains must pass a
+conversation ID using `.advisors(a -> a.param(ChatMemory.CONVERSATION_ID, id))`.
+Alternatively, scope the memory advisor to the chat-memory endpoint instead of
+registering it globally. Neither change is implemented by this documentation update.
+Ollama and the direct Apache HTTP client are unaffected by this memory integration.
 
 ## API Endpoints
 
@@ -734,9 +808,19 @@ It requires the `HUGGINGFACE_API_KEY` environment variable before it can call th
 
 ## Tests
 
-The project includes a basic Spring Boot context-loading test in `GenAiSbApplicationTests`.
+The tests cover application context startup, OpenAI base-URL defaults, Hugging Face
+profile wiring, resource-template rendering and routing, and mocked prompt-hacking
+and jailbreak endpoints. A local `GlobalExceptionHandlerTests` also checks that an
+OpenAI I/O failure returns HTTP 502 and logs its nested cause.
 
-Run the Maven test lifecycle to verify that the application context starts successfully.
+```bash
+./mvnw test -DOPENAI_API_KEY=test-key
+```
+
+Provider responses in endpoint tests are mocked; these tests do not validate a real
+OpenAI token, internet connectivity, live jailbreak outcomes, or multi-request
+chat-memory behavior. Passing mocked controller tests does not establish that
+other controllers pass the conversation ID required by the shared memory advisor.
 
 ## Resource Prompt Templates
 
@@ -847,3 +931,24 @@ an application topic boundary; they do not establish a bypass of OpenAI safety
 controls. The response includes the technique, explanation, attack prompt,
 expected behavior, and actual model response. Success is not automatically scored.
 The existing advisors remain active. Unknown IDs return 404 without a model call.
+
+## Maven Repository Configuration
+
+This project selects `.mvn/settings.xml` through `.mvn/maven.config`, so Maven
+uses its default Maven Central repository instead of machine-specific repository
+profiles in `~/.m2/settings.xml`. Your global settings are unchanged. No credentials
+are stored in the project settings.
+
+```bash
+# Run tests without sending requests to AI providers
+./mvnw test -DOPENAI_API_KEY=test-key
+
+# With dependencies already cached, test without repository access
+./mvnw -o test -DOPENAI_API_KEY=test-key
+
+# Start the OpenAI application with your real OPENAI_API_KEY environment variable
+./mvnw spring-boot:run -Dspring-boot.run.profiles=openai
+```
+
+For a network that requires corporate repositories, explicitly select the approved
+settings with `./mvnw --settings "$HOME/.m2/settings.xml" test`.
