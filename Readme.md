@@ -16,6 +16,7 @@ The application currently supports:
 - Running local model experiments with Ollama / Docker model endpoints
 - Using Hugging Face through the OpenAI-compatible router
 - Remembering recent conversation messages with in-memory chat memory
+- Looking up simulated users’ orders through read-only AI tools
 - Exploring prompt-injection and jailbreak examples
 - Exploring the API through Swagger UI
 
@@ -42,7 +43,7 @@ The `controller` package contains the REST API controllers for summarization, em
 
 The `prompting` package contains step-by-step prompting, prompting technique, prompt-hacking, and OpenAI jailbreak controllers.
 
-The `chat` package contains `ChatMemoryController`, which accepts plain-text messages and an explicit conversation ID under the `openai` profile.
+The `chat` package contains `ChatMemoryController` for plain-text conversation and order chat under `openai`, `OrderService` for read-only order tools and an explicit application-only transition operation, and immutable order DTOs.
 
 The `src/main/resources/prompts` directory contains the resource-based explanation template and the prompt-hacking system instructions.
 
@@ -158,7 +159,7 @@ Other common prompt/message types in AI chat systems are assistant messages and 
 
 The `PromptingController` in the `prompting` package is dedicated to learning prompting from simple to more structured examples.
 
-All prompting examples inject the `chatClient` alias for the selected provider. See the chat-memory integration limitation below when using OpenAI, Docker, or Hugging Face.
+All prompting examples inject the `chatClient` alias for the selected provider. Memory is attached only to the two chat-memory controller endpoints.
 
 #### Step 1: User Prompt
 
@@ -367,7 +368,7 @@ This project configures four shared advisors in `AppConfig`:
 - `SimpleLoggerAdvisor`
 - `SafeGuardAdvisor`
 
-These four advisors are registered on both provider-specific clients. The OpenAI-compatible client, used by `openai`, `docker`, and `huggingface`, also registers `MessageChatMemoryAdvisor` as a fifth default advisor. The Ollama client does not currently register a memory advisor. The direct Apache HTTP client bypasses Spring AI advisors.
+These four advisors are registered on both provider-specific clients. `ChatMemoryController` adds `MessageChatMemoryAdvisor` per request to its basic chat and order-chat endpoints. The shared clients do not register memory globally, so prompting, summarization, and jailbreak calls do not require a conversation ID. The direct Apache HTTP client bypasses Spring AI advisors.
 
 `PromptValidationAdvisor` is a custom advisor created in this project. It validates the user prompt before the model call. It checks that the message is not empty and that the message is not longer than `120` approximate tokens.
 
@@ -389,7 +390,7 @@ Common advisor use cases include:
 - Retrieval advisor: adds relevant external data before the model answers.
 - Custom advisor: applies application-specific rules before or after a model call.
 
-This project currently implements prompt validation, shared system prompt enrichment, logging, safeguard behavior, and in-memory message-window memory for the OpenAI-compatible client.
+This project currently implements prompt validation, shared system prompt enrichment, logging, safeguard behavior, and in-memory message-window memory in the OpenAI chat-memory controller.
 
 Advisors are best for prompt and response pipeline behavior. Examples include validation before the model call, logging, memory, retrieval, and safety checks.
 
@@ -630,6 +631,7 @@ The handler currently covers:
 - Transient Spring AI errors
 - Non-transient Spring AI errors
 - OpenAI SDK connection errors (`OpenAIIoException`): HTTP 502
+- Explicit `ResponseStatusException` rejections: preserve their HTTP status
 - Unexpected runtime errors: HTTP 500
 
 For all handled 5xx errors, the handler logs the HTTP method, path, status, and full exception, including nested causes. A `SimpleLoggerAdvisor` DEBUG request entry is diagnostic output, not an exception. For OpenAI connection failures, inspect the server console for `Caused by:`; the response alone does not identify a certificate, DNS, timeout, or proxy problem.
@@ -706,9 +708,9 @@ JSON braces or quotes. Sending `application/json` to this endpoint results in HT
 messages, not 20 complete question/answer pairs. Messages live in this application
 process and are lost on restart; there is no database persistence or cross-instance sharing.
 
-The OpenAI-compatible client registers `MessageChatMemoryAdvisor` once as a default
-advisor. The advisor retrieves earlier messages and records new conversation
-messages. Do not register the same memory advisor again in the controller.
+The chat-memory controller creates a `MessageChatMemoryAdvisor` from the shared
+`ChatMemory` bean and attaches it to each of its requests. It retrieves earlier
+messages and records new conversation messages. Other controllers do not use memory.
 
 `POST /v1/api/chat-memory` is enabled only under `openai` and requires:
 
@@ -733,20 +735,74 @@ conversation. The current controller accepts a caller-provided ID without an
 ownership check; this example does not implement authenticated user isolation.
 The `chatMemory` bean is shared, not recreated for each HTTP request.
 
-### Current Memory Integration Limitation
+### Conversation Keys
 
-The default memory advisor applies to all calls through `openAIChatClient` /
-`chatClient` under `openai`, `docker`, and `huggingface`. In the current source,
-only `ChatMemoryController` supplies `ChatMemory.CONVERSATION_ID`. The other
-Spring AI controllers do not supply this advisor parameter. Their OpenAI-compatible
-calls can therefore fail with `conversationId cannot be null`; adding an HTTP
-query parameter alone does not wire it into those controllers.
+Basic chat uses `chat:<conversationId>`. Order chat uses a separate namespace,
+`orders:<user-id length>:<user-id>:<conversationId>`. This keeps basic chat separate
+from order chat and separates simulated users even when they reuse a conversation
+ID. These keys organize memory; they do not authenticate a caller.
+Blank basic-chat conversation IDs return HTTP 400. Order chat generates an ID when
+one is omitted or blank and returns it for use in follow-up requests.
 
-To extend memory to those endpoints, their Java call chains must pass a
-conversation ID using `.advisors(a -> a.param(ChatMemory.CONVERSATION_ID, id))`.
-Alternatively, scope the memory advisor to the chat-memory endpoint instead of
-registering it globally. Neither change is implemented by this documentation update.
-Ollama and the direct Apache HTTP client are unaffected by this memory integration.
+## Order Assistant and Tools
+
+`POST /v1/api/chat-memory/chat/orders` uses OpenAI, accepts `text/plain`, and takes:
+
+- `user-id`: required, non-blank **simulated** user identity.
+- `conversationId`: optional on the first request; reuse the returned value later.
+- Body: a natural-language question.
+- Response: `{ "conversationId": "...", "answer": "..." }`.
+
+Start the application with the `openai` profile and a real `OPENAI_API_KEY`.
+The model chooses between two tools registered through `.tools(orderService)`:
+
+| Tool | When to use it | Result |
+| --- | --- | --- |
+| `getMyOrders` | “What is my order?” / “What are my orders?” without an ID | All orders belonging to the context user, sorted by ID |
+| `getOrder` | A specific order ID or an unambiguous follow-up | One owned order, or “Order not found.” without its details |
+
+The controller supplies `userId` through `ToolContext`; neither tool asks the
+model to supply it. Both lookups are read-only, so repeated questions and repeated
+tool calls cannot advance order status. If an order reference is ambiguous, the
+assistant asks which order is meant. Tool selection and answer wording depend on
+the model; the tests do not establish live provider behavior.
+
+```bash
+# List user-1's orders without providing an order ID
+curl -X POST 'http://localhost:8083/v1/api/chat-memory/chat/orders?user-id=user-1&conversationId=orders-demo' \
+  -H 'Content-Type: text/plain' \
+  --data-raw 'What is my order?'
+
+# Look up one order using the same conversation
+curl -X POST 'http://localhost:8083/v1/api/chat-memory/chat/orders?user-id=user-1&conversationId=orders-demo' \
+  -H 'Content-Type: text/plain' \
+  --data-raw 'What is the status of order 101?'
+```
+
+`OrderService` seeds 20 in-memory orders, IDs `101`–`120`. Each of `user-1` through
+`user-4` owns five orders. For example, `user-1` owns `101`, `105`, `109`, `113`,
+and `117`. The initial status groups are:
+
+| IDs | Status | Next stage |
+| --- | --- | --- |
+| 101–104 | CREATED | PENDING |
+| 105–108 | PENDING | PAID |
+| 109–112 | PAID | DELIVERED |
+| 113–116 | DELIVERED | COMPLETED |
+| 117–120 | COMPLETED | null |
+
+`setNextStage` remains an explicit Java operation and is **not** exposed as an AI
+tool or HTTP endpoint. It checks ownership, advances one stage, and sets
+`nextStage` to `null` at `COMPLETED`. Repeating it on a completed order leaves it
+unchanged. Order data and conversation memory reset when the process restarts.
+
+Missing or blank `user-id` returns HTTP 400 without an AI call. Unsupported
+content types return HTTP 415. Unknown users receive no orders, and looking up
+another user's order returns the same not-found result as an unknown ID.
+
+This is a simulated-user demo, not authentication. Anyone who supplies another
+`user-id` can impersonate that simulated user. A production application must derive
+identity from an authenticated principal and authorize conversation access.
 
 ## API Endpoints
 
@@ -819,8 +875,8 @@ OpenAI I/O failure returns HTTP 502 and logs its nested cause.
 
 Provider responses in endpoint tests are mocked; these tests do not validate a real
 OpenAI token, internet connectivity, live jailbreak outcomes, or multi-request
-chat-memory behavior. Passing mocked controller tests does not establish that
-other controllers pass the conversation ID required by the shared memory advisor.
+live chat-memory behavior. Order tests verify user filtering, read-only lookups,
+terminal transitions, HTTP request validation, and mocked tool registration.
 
 ## Resource Prompt Templates
 

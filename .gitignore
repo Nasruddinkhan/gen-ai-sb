@@ -31,7 +31,8 @@ build/
 
 ### VS Code ###
 .vscode/
-/.mvn/
-.mvn
+/.mvn/*
+!/.mvn/maven.config
+!/.mvn/settings.xml
 mvnw.cmd
 mvnw

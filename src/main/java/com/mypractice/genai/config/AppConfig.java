@@ -5,6 +5,9 @@ import com.mypractice.genai.advisor.PromptValidationAdvisor;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.chat.client.advisor.SafeGuardAdvisor;
 import org.springframework.ai.chat.client.advisor.SimpleLoggerAdvisor;
+import org.springframework.ai.chat.memory.ChatMemory;
+import org.springframework.ai.chat.memory.InMemoryChatMemoryRepository;
+import org.springframework.ai.chat.memory.MessageWindowChatMemory;
 import org.springframework.ai.ollama.OllamaChatModel;
 import org.springframework.ai.openai.OpenAiChatModel;
 import org.springframework.context.annotation.Bean;
@@ -24,7 +27,8 @@ public class AppConfig {
                                 SimpleLoggerAdvisor simpleLoggerAdvisor,
                                 SafeGuardAdvisor safeGuardAdvisor){
         return ChatClient.builder(openAiChatModel)
-                .defaultAdvisors(promptValidationAdvisor, defaultSystemPromptAdvisor, simpleLoggerAdvisor, safeGuardAdvisor)
+                .defaultAdvisors(promptValidationAdvisor, defaultSystemPromptAdvisor, simpleLoggerAdvisor,
+                        safeGuardAdvisor)
                 .build();
     }
 
@@ -64,6 +68,14 @@ public class AppConfig {
         return  SafeGuardAdvisor.builder()
                 .sensitiveWords(List.of("password", "username"))
                 .failureResponse("Your request contains restricted information.")
+                .build();
+    }
+
+    @Bean
+    ChatMemory chatMemory() {
+        return MessageWindowChatMemory.builder()
+                .chatMemoryRepository(new InMemoryChatMemoryRepository())
+                .maxMessages(20)
                 .build();
     }
 }
